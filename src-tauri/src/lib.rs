@@ -681,6 +681,8 @@ fn aide_hud_context_menu(
 struct HudLayout {
     collapsed: bool,
     expanded_width: f64,
+    width: f64,
+    height: f64,
 }
 
 #[derive(Deserialize)]
@@ -742,6 +744,8 @@ async fn hud_internal_window_layout(
                 .map_err(|_| ApiError::new("INTERNAL_ERROR", "无法调整窗口位置"))?;
         }
         layout.collapsed = request.collapsed;
+        layout.width = request.width;
+        layout.height = request.height;
         if !request.collapsed {
             layout.expanded_width = request.width;
         }
@@ -1047,6 +1051,40 @@ pub fn run() {
                                 }
                             }
                         }
+                    }
+                    tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                        let app = window.app_handle().clone();
+                        let scale = *scale_factor;
+                        tauri::async_runtime::spawn(async move {
+                            let _ = app.clone().run_on_main_thread(move || {
+                                if let Some(hud) = app.get_webview_window("hud") {
+                                    let target = app.try_state::<HudLayoutState>().and_then(|state| {
+                                        state
+                                            .0
+                                            .try_lock()
+                                            .ok()
+                                            .map(|l| (l.collapsed, l.width, l.height))
+                                    });
+                                    let (w, h) = match target {
+                                        Some((true, _, _)) => (HUD_ORB_SIZE, HUD_ORB_SIZE),
+                                        Some((false, w, h)) if w >= 40.0 && h >= 40.0 => (w, h),
+                                        _ => return,
+                                    };
+                                    let actual_scale = hud.scale_factor().unwrap_or(scale);
+                                    let physical = tauri::PhysicalSize::new(
+                                        (w * actual_scale).round().max(1.0) as u32,
+                                        (h * actual_scale).round().max(1.0) as u32,
+                                    );
+                                    let _ = hud.set_size(physical);
+                                    #[cfg(windows)]
+                                    let _ = hud.with_webview(|platform| unsafe {
+                                        let _ = platform
+                                            .controller()
+                                            .NotifyParentWindowPositionChanged();
+                                    });
+                                }
+                            });
+                        });
                     }
                     _ => {}
                 }

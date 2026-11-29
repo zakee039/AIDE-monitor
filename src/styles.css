@@ -257,7 +257,7 @@ select { min-height: 32px; font-size: 11px; border: 1px solid var(--border); bor
 /* Compact HUD: one line per account and one recommendation line. */
 .hud-shell, .settings-shell { --accent-ink: color-mix(in srgb, var(--accent) 30%, var(--text) 70%); }
 .hud-shell { width: max-content; min-height: 48px; max-height: 560px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--border) 35%, var(--background)); box-shadow: 0 4px 16px #353b3115; overflow: auto; }
-:root:has(.desktop.hud-stage) { background: transparent; }
+:root:has(.desktop.hud-stage) { background: transparent; overflow: hidden; }
 .desktop.hud-stage { min-height: 0; }
 .desktop .hud-shell { width: max-content; max-width: 1000px; height: auto; min-height: 48px; max-height: 560px; border-radius: 8px; }
 .hud-body { padding: 6px; flex: none; display: block; overflow: visible; }

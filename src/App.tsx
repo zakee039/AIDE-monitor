@@ -203,7 +203,7 @@ export default function App() {
       } catch (failure) { if (active) setActionError(errorMessage(failure)); }
       finally { resizing = false; if (active) { setTransitioning(false); changing.current = false; } }
     };
-    const measure = () => {
+    const measure = (force = false) => {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         const bounds = panel.getBoundingClientRect();
@@ -211,17 +211,40 @@ export default function App() {
         // fractional measurement noise. Expanded content still rounds upward.
         const size = collapsed ? { width: 43, height: 43 } : { width: Math.max(40, Math.min(1000, Math.ceil(bounds.width))), height: Math.max(40, Math.min(560, Math.ceil(bounds.height))) };
         const key = `${size.width}:${size.height}`;
-        if (key !== previousSize) {
+        const viewportMismatch = Math.abs(window.innerWidth - size.width) > 1 || Math.abs(window.innerHeight - size.height) > 1;
+        if (force || viewportMismatch || key !== previousSize) {
           previousSize = key;
           pending = size;
           void resize();
         }
       }, 80);
     };
-    const observer = new ResizeObserver(measure);
+    const onWindowResize = () => measure(false);
+    let dprCleanup: (() => void) | undefined;
+    const watchDpr = () => {
+      dprCleanup?.();
+      const mq = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      const onDprChange = () => {
+        watchDpr();
+        measure(true);
+      };
+      mq.addEventListener("change", onDprChange, { once: true });
+      dprCleanup = () => mq.removeEventListener("change", onDprChange);
+    };
+    const observer = new ResizeObserver(() => measure(false));
     observer.observe(panel);
-    measure();
-    return () => { active = false; observer.disconnect(); window.clearTimeout(timer); };
+    window.addEventListener("resize", onWindowResize);
+    window.visualViewport?.addEventListener("resize", onWindowResize);
+    watchDpr();
+    measure(false);
+    return () => {
+      active = false;
+      observer.disconnect();
+      window.removeEventListener("resize", onWindowResize);
+      window.visualViewport?.removeEventListener("resize", onWindowResize);
+      dprCleanup?.();
+      window.clearTimeout(timer);
+    };
   }, [settingsView, collapsed]);
 
   const perform = async (key: string, action: () => Promise<unknown>, success?: string) => {
