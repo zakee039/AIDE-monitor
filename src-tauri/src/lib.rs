@@ -691,6 +691,173 @@ struct HudLayoutRequest {
     collapsed: bool,
     width: f64,
     height: f64,
+    #[serde(default)]
+    force: bool,
+}
+
+fn hud_live_scale_factor(window: &WebviewWindow, fallback: Option<f64>) -> f64 {
+    #[cfg(windows)]
+    {
+        if let Ok(hwnd) = window.hwnd() {
+            unsafe {
+                let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+                if dpi > 0 {
+                    return dpi as f64 / 96.0;
+                }
+            }
+        }
+    }
+    window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.scale_factor())
+        .or_else(|| window.scale_factor().ok())
+        .or(fallback)
+        .unwrap_or(1.0)
+}
+
+fn sync_hud_window(
+    window: &WebviewWindow,
+    width: f64,
+    height: f64,
+    scale: f64,
+    force_webview_resync: bool,
+) -> tauri::Result<()> {
+    let phys_w = (width * scale).round().max(1.0) as u32;
+    let phys_h = (height * scale).round().max(1.0) as u32;
+    window.set_size(tauri::PhysicalSize::new(phys_w, phys_h))?;
+    window.set_resizable(false)?;
+    #[cfg(windows)]
+    {
+        let hwnd_raw = window.hwnd().ok().map(|h| h.0 as isize);
+        let _ = window.with_webview(move |platform| unsafe {
+            use windows::Win32::Foundation::{HWND, RECT};
+            use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+            let hud_hwnd = hwnd_raw.map(|raw| HWND(raw as *mut core::ffi::c_void));
+            let controller = platform.controller();
+            let (mut target_w, mut target_h) = (phys_w as i32, phys_h as i32);
+            if let Some(hwnd) = hud_hwnd {
+                let mut client = RECT::default();
+                if GetClientRect(hwnd, &mut client).is_ok() {
+                    let cw = client.right - client.left;
+                    let ch = client.bottom - client.top;
+                    if cw > 0 && ch > 0 {
+                        target_w = cw;
+                        target_h = ch;
+                    }
+                }
+            }
+            let target = RECT {
+                left: 0,
+                top: 0,
+                right: target_w,
+                bottom: target_h,
+            };
+            let mut current = RECT::default();
+            let same_bounds = controller.Bounds(&mut current).is_ok()
+                && current.left == target.left
+                && current.top == target.top
+                && current.right == target.right
+                && current.bottom == target.bottom;
+            if force_webview_resync && same_bounds && target_w > 1 {
+                let _ = controller.SetBounds(RECT {
+                    left: 0,
+                    top: 0,
+                    right: target_w - 1,
+                    bottom: target_h,
+                });
+            }
+            let _ = controller.SetBounds(target);
+            if let Some(hud_hwnd) = hud_hwnd {
+                let mut parent = HWND::default();
+                if controller.ParentWindow(&mut parent).is_ok()
+                    && !parent.0.is_null()
+                    && parent != hud_hwnd
+                {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                        parent,
+                        None,
+                        0,
+                        0,
+                        target_w,
+                        target_h,
+                        windows::Win32::UI::WindowsAndMessaging::SWP_ASYNCWINDOWPOS
+                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
+                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+                    );
+                }
+            }
+            let _ = controller.NotifyParentWindowPositionChanged();
+        });
+    }
+    Ok(())
+}
+
+fn schedule_hud_resync(app: tauri::AppHandle, fallback_scale: Option<f64>) {
+    tauri::async_runtime::spawn(async move {
+        for delay_ms in [0u64, 200, 700] {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Some(hud) = handle.get_webview_window("hud") {
+                    let target = handle.try_state::<HudLayoutState>().and_then(|state| {
+                        state
+                            .0
+                            .try_lock()
+                            .ok()
+                            .map(|l| (l.collapsed, l.width, l.height))
+                    });
+                    let (w, h) = match target {
+                        Some((true, _, _)) => (HUD_ORB_SIZE, HUD_ORB_SIZE),
+                        Some((false, w, h)) if w >= 40.0 && h >= 40.0 => (w, h),
+                        _ => return,
+                    };
+                    let scale = hud_live_scale_factor(&hud, fallback_scale);
+                    let _ = sync_hud_window(&hud, w, h, scale, true);
+                    let _ = hud.emit("aide://sync-layout", ());
+                }
+            });
+        }
+    });
+}
+
+#[cfg(windows)]
+fn install_hud_display_watcher(hud: &WebviewWindow) {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WM_DISPLAYCHANGE};
+
+    const SUBCLASS_ID: usize = 0x4149_4445;
+
+    unsafe extern "system" fn subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        uid: usize,
+        ref_data: usize,
+    ) -> LRESULT {
+        if msg == WM_DISPLAYCHANGE && ref_data != 0 {
+            let app = &*(ref_data as *const tauri::AppHandle);
+            schedule_hud_resync(app.clone(), None);
+        } else if msg == WM_DESTROY && ref_data != 0 {
+            let _ = RemoveWindowSubclass(hwnd, Some(subclass_proc), uid);
+            drop(Box::from_raw(ref_data as *mut tauri::AppHandle));
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    if let Ok(hwnd) = hud.hwnd() {
+        let boxed = Box::into_raw(Box::new(hud.app_handle().clone())) as usize;
+        unsafe {
+            if !SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, boxed).as_bool() {
+                drop(Box::from_raw(boxed as *mut tauri::AppHandle));
+            }
+        }
+    }
 }
 
 // Internal trusted-HUD sizing: content determines the expanded size, while the
@@ -726,12 +893,8 @@ async fn hud_internal_window_layout(
         let position = window
             .outer_position()
             .map_err(|_| ApiError::new("INTERNAL_ERROR", "无法读取窗口位置"))?;
-        let scale = window
-            .scale_factor()
-            .map_err(|_| ApiError::new("INTERNAL_ERROR", "无法读取显示缩放"))?;
-        window
-            .set_size(tauri::LogicalSize::new(request.width, request.height))
-            .and_then(|_| window.set_resizable(false))
+        let scale = hud_live_scale_factor(&window, None);
+        sync_hud_window(&window, request.width, request.height, scale, request.force)
             .map_err(|_| ApiError::new("INTERNAL_ERROR", "无法调整悬浮窗"))?;
         if layout.collapsed != request.collapsed {
             // Keep the right edge in place when the far-right fold control is used.
@@ -881,6 +1044,8 @@ pub fn run() {
             let service = Service::new(dir, Some(app.handle().clone()))
                 .map_err(|error| std::io::Error::other(error.message))?;
             if let Some(hud) = app.get_webview_window("hud") {
+                #[cfg(windows)]
+                install_hud_display_watcher(&hud);
                 let _ = hud.set_always_on_top(service.settings().display.always_on_top);
                 if let Some((x, y)) = service.saved_position() {
                     let monitors = hud.available_monitors().unwrap_or_default();
@@ -1053,38 +1218,7 @@ pub fn run() {
                         }
                     }
                     tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                        let app = window.app_handle().clone();
-                        let scale = *scale_factor;
-                        tauri::async_runtime::spawn(async move {
-                            let _ = app.clone().run_on_main_thread(move || {
-                                if let Some(hud) = app.get_webview_window("hud") {
-                                    let target = app.try_state::<HudLayoutState>().and_then(|state| {
-                                        state
-                                            .0
-                                            .try_lock()
-                                            .ok()
-                                            .map(|l| (l.collapsed, l.width, l.height))
-                                    });
-                                    let (w, h) = match target {
-                                        Some((true, _, _)) => (HUD_ORB_SIZE, HUD_ORB_SIZE),
-                                        Some((false, w, h)) if w >= 40.0 && h >= 40.0 => (w, h),
-                                        _ => return,
-                                    };
-                                    let actual_scale = hud.scale_factor().unwrap_or(scale);
-                                    let physical = tauri::PhysicalSize::new(
-                                        (w * actual_scale).round().max(1.0) as u32,
-                                        (h * actual_scale).round().max(1.0) as u32,
-                                    );
-                                    let _ = hud.set_size(physical);
-                                    #[cfg(windows)]
-                                    let _ = hud.with_webview(|platform| unsafe {
-                                        let _ = platform
-                                            .controller()
-                                            .NotifyParentWindowPositionChanged();
-                                    });
-                                }
-                            });
-                        });
+                        schedule_hud_resync(window.app_handle().clone(), Some(*scale_factor));
                     }
                     _ => {}
                 }

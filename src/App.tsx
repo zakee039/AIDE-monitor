@@ -184,8 +184,10 @@ export default function App() {
     let timer: number | undefined;
     let previousSize = "";
     let active = true;
-    let pending: { width: number; height: number } | undefined;
+    let pending: { width: number; height: number; force: boolean } | undefined;
     let resizing = false;
+    let lastDpr = window.devicePixelRatio;
+    let lastForcedAt = 0;
     const resize = async () => {
       if (resizing) return;
       resizing = true;
@@ -211,10 +213,14 @@ export default function App() {
         // fractional measurement noise. Expanded content still rounds upward.
         const size = collapsed ? { width: 43, height: 43 } : { width: Math.max(40, Math.min(1000, Math.ceil(bounds.width))), height: Math.max(40, Math.min(560, Math.ceil(bounds.height))) };
         const key = `${size.width}:${size.height}`;
+        const dprChanged = window.devicePixelRatio !== lastDpr;
+        if (dprChanged) lastDpr = window.devicePixelRatio;
         const viewportMismatch = Math.abs(window.innerWidth - size.width) > 1 || Math.abs(window.innerHeight - size.height) > 1;
-        if (force || viewportMismatch || key !== previousSize) {
+        const needsForce = force || dprChanged || viewportMismatch;
+        if (needsForce || key !== previousSize) {
           previousSize = key;
-          pending = size;
+          pending = { ...size, force: needsForce };
+          if (needsForce) lastForcedAt = Date.now();
           void resize();
         }
       }, 80);
@@ -231,6 +237,15 @@ export default function App() {
       mq.addEventListener("change", onDprChange, { once: true });
       dprCleanup = () => mq.removeEventListener("change", onDprChange);
     };
+    let stopSyncEvent: (() => void) | undefined;
+    void listen("aide://sync-layout", () => measure(true)).then(fn => { if (active) stopSyncEvent = fn; else fn(); });
+    const heartbeat = window.setInterval(() => {
+      if (Date.now() - lastForcedAt < 1500) return;
+      const expected = collapsed ? { width: 43, height: 43 } : { width: Math.max(40, Math.min(1000, Math.ceil(panel.getBoundingClientRect().width))), height: Math.max(40, Math.min(560, Math.ceil(panel.getBoundingClientRect().height))) };
+      if (window.devicePixelRatio !== lastDpr || Math.abs(window.innerWidth - expected.width) > 1 || Math.abs(window.innerHeight - expected.height) > 1) {
+        measure(true);
+      }
+    }, 1000);
     const observer = new ResizeObserver(() => measure(false));
     observer.observe(panel);
     window.addEventListener("resize", onWindowResize);
@@ -243,6 +258,8 @@ export default function App() {
       window.removeEventListener("resize", onWindowResize);
       window.visualViewport?.removeEventListener("resize", onWindowResize);
       dprCleanup?.();
+      stopSyncEvent?.();
+      window.clearInterval(heartbeat);
       window.clearTimeout(timer);
     };
   }, [settingsView, collapsed]);
