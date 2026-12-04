@@ -8,7 +8,8 @@ use reqwest::{
 use serde_json::{json, Value};
 
 const ANTIGRAVITY_USER_AGENT: &str =
-    "antigravity/2.25.0 (aidev_client; os_type=windows; arch=amd64; cl=1003475615)";
+    "antigravity/hub/2.34.0 (aidev_client; os_type=windows; arch=amd64; cl=1026637980)";
+const CLAUDE_USER_AGENT: &str = "claude-code/2.1.50";
 
 fn antigravity_post(
     client: &Client,
@@ -71,6 +72,7 @@ pub fn request(client: &Client, c: &Credentials) -> Result<RequestBuilder, ApiEr
         .header(
             "User-Agent",
             match c.provider.as_str() {
+                "claude" => CLAUDE_USER_AGENT,
                 "grok" => "grok-cli/1.0.52",
                 _ => concat!("AIDE-monitor/", env!("CARGO_PKG_VERSION")),
             },
@@ -222,7 +224,7 @@ fn antigravity_windows(v: &Value) -> Result<Vec<QuotaWindow>, ApiError> {
                     "gemini4".to_owned()
                 }
                 _ if root.starts_with("gemini-argon-")
-                    || root.starts_with("gemini-4-argon-")
+                    || root.starts_with("gemini-4-")
                     || root.starts_with("argon-") =>
                 {
                     "gemini4".to_owned()
@@ -338,6 +340,14 @@ pub fn supplement_antigravity_models(quota: &mut AccountQuota, models_response: 
         if (!key_lower.contains("gemini") && !name_lower.contains("gemini"))
             || key_lower.contains("argon")
             || name_lower.contains("argon")
+            || key_lower.contains("gemini-4")
+            || name_lower.contains("gemini 4")
+            || key_lower.contains("neon")
+            || name_lower.contains("neon")
+            || key_lower.contains("carbon")
+            || name_lower.contains("carbon")
+            || key_lower.contains("hydrogen")
+            || name_lower.contains("hydrogen")
         {
             continue;
         }
@@ -802,11 +812,11 @@ mod tests {
             .unwrap();
             assert_eq!(r.url().scheme(), "https");
             assert!(r.headers()[AUTHORIZATION].is_sensitive());
+            if p == "claude" {
+                assert_eq!(r.headers()["user-agent"], CLAUDE_USER_AGENT);
+            }
             if p == "antigravity" {
-                assert_eq!(
-                    r.headers()["user-agent"],
-                    "antigravity/2.25.0 (aidev_client; os_type=windows; arch=amd64; cl=1003475615)"
-                );
+                assert_eq!(r.headers()["user-agent"], ANTIGRAVITY_USER_AGENT);
                 let models_req = antigravity_models_request(
                     &c,
                     &Credentials {
@@ -825,10 +835,7 @@ mod tests {
                     models_req.url().as_str(),
                     "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels"
                 );
-                assert_eq!(
-                    models_req.headers()["user-agent"],
-                    "antigravity/2.25.0 (aidev_client; os_type=windows; arch=amd64; cl=1003475615)"
-                );
+                assert_eq!(models_req.headers()["user-agent"], ANTIGRAVITY_USER_AGENT);
             }
             assert!(!format!("{r:?}").contains("secret-synthetic"));
         }
@@ -839,6 +846,8 @@ mod tests {
             json!({"bucketId":"gemini-argon-wtu-weekly","remainingFraction":0,"resetTime":"2026-10-27T10:17:34Z"}),
             json!({"bucketId":"argon:weekly","remainingFraction":0,"resetTime":"2026-10-27T10:17:34Z"}),
             json!({"bucketId":"gemini-argon-custom-weekly","remainingFraction":0,"resetTime":"2026-10-27T10:17:34Z"}),
+            json!({"bucketId":"gemini-4-neon-weekly","remainingFraction":0,"resetTime":"2026-10-27T10:17:34Z"}),
+            json!({"bucketId":"gemini-4-carbon-weekly","remainingFraction":0,"resetTime":"2026-10-27T10:17:34Z"}),
             json!({"id":"gemini-argon-wtu-weekly","remaining_fraction":0,"reset_time":"2026-10-27T10:17:34Z"}),
         ] {
             let q = parse(
@@ -885,6 +894,9 @@ mod tests {
             "models": {
                 "a_internal_gemini": {"isInternal": true, "quotaInfo": {"remainingFraction": 0.1}},
                 "b_gemini_argon": {"displayName": "Gemini 4 Argon", "quotaInfo": {"remainingFraction": 0.2}},
+                "c_gemini_4_neon": {"displayName": "Gemini 4 Neon", "quotaInfo": {"remainingFraction": 0.3}},
+                "d_gemini_4_carbon": {"displayName": "Gemini 4 Carbon", "quotaInfo": {"remainingFraction": 0.4}},
+                "e_gemini_4_hydrogen": {"displayName": "Gemini 4 Hydrogen", "quotaInfo": {"remainingFraction": 0.5}},
                 "gemini-3-flash": {
                     "displayName": "Gemini 3 Flash",
                     "quotaInfo": {"remainingFraction": 0.95, "resetTime": "2026-10-31T12:46:31Z"}

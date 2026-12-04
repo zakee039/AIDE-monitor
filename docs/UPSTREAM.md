@@ -122,3 +122,14 @@ Gemini 4 Argon 的独立周池字段 `gemini-argon-wtu-weekly` 核对自 [Claude
 3. **缺失 `gemini-5h` 时的模型列表补充**：当云端 `retrieveUserQuotaSummary` 省略 `gemini-5h` 时，按需调用 `/v1internal:fetchAvailableModels` 从非内部、非 Argon 的 Gemini 模型 `quotaInfo` 中补充 `gemini-5h` 窗口，不伪造周额度或 Argon 额度。
 4. **账号文件 UTF-8 BOM 与本地命令行格式兼容**：支持读取带 UTF-8 BOM 的账号索引与详情 JSON，本地 Language Server 探测同时支持 `--csrf_token <token>` 与 `--csrf_token=<token>`。
 
+## 2026-12-04 额度刷新风控加固与门限调度核对
+
+1. **客户端 `User-Agent` / `originator` 同步更新**：
+   - Antigravity 云端接口同步至 `antigravity/hub/2.34.0 (aidev_client; os_type=windows; arch=amd64; cl=1026637980)`，同时拓展 `gemini-4-*` 桶归类并在补充 `gemini-5h` 时排除 `gemini-4` / `neon` / `carbon` / `hydrogen` 系列模型。
+   - Codex `wham/usage` 请求将 `originator` 同步为 `codex_cli_rs`、`User-Agent` 更新为 `codex_cli_rs/0.162.1 (Windows 10.0; x86_64)`，替代原有的第三方标识。
+   - Claude `/api/oauth/usage` 请求 `User-Agent` 更新为 `claude-code/2.1.50`，减少非官方客户端头导致的持续 429 限流。
+2. **按服务商独立 FIFO 门限调度**：将全局并发信号量替换为按 `provider_id` 隔离的门限 Worker；每个服务商并发上限为 `1`、严格 FIFO 排队、每次网络请求间隔 `10s–12s`（随机抖动），不同服务商之间并行执行；取消 60s 排队超时（仅保留 `generation` 失效取消与单次请求 15s 网络超时）；遇到 `429` 时将同池下一次放行顺延至 `Retry-After`（上限 120s）。自动刷新周期 `refresh_started` 锚定在 `t0`，操作冷却与退避从实际完成时刻起算，并在全局自动周期上增加 ±10%（上限 ±30s）抖动。
+3. **`401` / `403` 自动熔断与本地凭据变更自愈**：账号遭遇 `AUTH_EXPIRED` 或 `UPSTREAM_FORBIDDEN` 后暂停自动网络轮询，仅在原定时周期内只读校验本地凭据 SHA-256 哈希；检测到本地 `access_token` 更新或用户手动点刷新后恢复。
+4. **Antigravity 双请求与本地探测减负**：`fetchAvailableModels` 补充无结果时写入 6 小时负缓存（手动刷新可强制重试）；`antigravity_local` 对 v2.34+ 无静态 `--csrf_token` 或本地 RPC 拒连的同 PID 进程写入 10 分钟 `Unavailable` 负缓存（账号不匹配除外）。
+5. **Codex 官方账号本地会话零网络优先**：自动刷新 `official-*` 账号时优先只读扫描 `~/.codex/sessions/YYYY/MM/DD/*.jsonl` 尾部最新 `token_count.rate_limits` 事件；命中有效窗口即跳过 `wham/usage` 网络请求（不消耗门限冷却），手动刷新仍强制实时联网核对。
+

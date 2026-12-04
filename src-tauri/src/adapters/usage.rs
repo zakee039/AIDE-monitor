@@ -7,21 +7,96 @@ use reqwest::{
     Client, RequestBuilder, Response, StatusCode,
 };
 use serde_json::Value;
+use std::path::Path;
 
 const USAGE_ENDPOINT: &str = "https://chatgpt.com/backend-api/wham/usage";
+const CODEX_ORIGINATOR: &str = "codex_cli_rs";
+const CODEX_USER_AGENT: &str = "codex_cli_rs/0.162.1 (Windows 10.0; x86_64)";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
+pub struct FetchOptions<'a> {
+    pub allow_antigravity_models_supplement: bool,
+    pub codex_local_root: Option<&'a Path>,
+    pub codex_source_id: Option<&'a str>,
+    pub codex_local_max_age: Option<std::time::Duration>,
+}
+
+impl<'a> Default for FetchOptions<'a> {
+    fn default() -> Self {
+        Self {
+            allow_antigravity_models_supplement: true,
+            codex_local_root: None,
+            codex_source_id: None,
+            codex_local_max_age: None,
+        }
+    }
+}
+
+pub struct FetchOutcome {
+    pub quota: AccountQuota,
+    pub used_network: bool,
+    pub models_supplement_attempted: bool,
+    pub models_supplement_found: bool,
+}
+
 /// The caller must supply a client with redirects disabled. This adapter never accepts a URL.
+#[allow(dead_code)]
 pub async fn fetch_quota(
     client: &Client,
     credentials: &Credentials,
     hud_account_id: &str,
 ) -> Result<AccountQuota, ApiError> {
+    fetch_quota_with_options(client, credentials, hud_account_id, FetchOptions::default())
+        .await
+        .map(|outcome| outcome.quota)
+}
+
+/// Fetch quota with local fast paths and optional Antigravity models supplementation.
+pub async fn fetch_quota_with_options(
+    client: &Client,
+    credentials: &Credentials,
+    hud_account_id: &str,
+    options: FetchOptions<'_>,
+) -> Result<FetchOutcome, ApiError> {
+    if credentials.provider == "codex_usage" {
+        if let (Some(root), Some(source_id), Some(max_age)) = (
+            options.codex_local_root,
+            options.codex_source_id,
+            options.codex_local_max_age,
+        ) {
+            let root_owned = root.to_path_buf();
+            let source_owned = source_id.to_owned();
+            let hud_owned = hud_account_id.to_owned();
+            if let Ok(Some(quota)) = tokio::task::spawn_blocking(move || {
+                super::codex_local::fetch_quota(
+                    &root_owned,
+                    &source_owned,
+                    &hud_owned,
+                    max_age,
+                    Utc::now(),
+                )
+            })
+            .await
+            {
+                return Ok(FetchOutcome {
+                    quota,
+                    used_network: false,
+                    models_supplement_attempted: false,
+                    models_supplement_found: false,
+                });
+            }
+        }
+    }
     if credentials.provider == "antigravity" {
         if let Ok(quota) =
             super::antigravity_local::fetch_quota(hud_account_id, credentials, client).await
         {
-            return Ok(quota);
+            return Ok(FetchOutcome {
+                quota,
+                used_network: false,
+                models_supplement_attempted: false,
+                models_supplement_found: false,
+            });
         }
     }
     let response = (if credentials.provider == "codex_usage" {
@@ -34,21 +109,48 @@ pub async fn fetch_quota(
     .map_err(network_error)?;
     let mut quota =
         read_provider_response(response, hud_account_id, &credentials.provider).await?;
+    let mut models_supplement_attempted = false;
+    let mut models_supplement_found = false;
     if credentials.provider == "antigravity"
-        && !quota
-            .windows
-            .iter()
-            .any(|w| w.id == "gemini-5h" && w.remaining_percent.is_some())
+        && options.allow_antigravity_models_supplement
+        && !has_gemini_5h(&quota)
     {
-        if let Ok(req) = super::providers::antigravity_models_request(client, credentials) {
-            if let Ok(resp) = req.send().await {
-                if let Ok((models_val, _)) = read_json_body(resp).await {
-                    super::providers::supplement_antigravity_models(&mut quota, &models_val);
-                }
-            }
+        (models_supplement_attempted, models_supplement_found) = supplement_with_request(
+            &mut quota,
+            super::providers::antigravity_models_request(client, credentials),
+        )
+        .await;
+    }
+    Ok(FetchOutcome {
+        quota,
+        used_network: true,
+        models_supplement_attempted,
+        models_supplement_found,
+    })
+}
+
+fn has_gemini_5h(quota: &AccountQuota) -> bool {
+    quota
+        .windows
+        .iter()
+        .any(|w| w.id == "gemini-5h" && w.remaining_percent.is_some())
+}
+
+async fn supplement_with_request(
+    quota: &mut AccountQuota,
+    request: Result<RequestBuilder, ApiError>,
+) -> (bool, bool) {
+    let Ok(req) = request else {
+        return (false, false);
+    };
+    let mut attempted = false;
+    if let Ok(resp) = req.send().await {
+        attempted = true;
+        if let Ok((models_val, _)) = read_json_body(resp).await {
+            super::providers::supplement_antigravity_models(quota, &models_val);
         }
     }
-    Ok(quota)
+    (attempted, has_gemini_5h(quota))
 }
 
 fn quota_request(client: &Client, credentials: &Credentials) -> Result<RequestBuilder, ApiError> {
@@ -67,11 +169,8 @@ fn quota_request(client: &Client, credentials: &Credentials) -> Result<RequestBu
         .timeout(std::time::Duration::from_secs(15))
         .header(AUTHORIZATION, authorization)
         .header("ChatGPT-Account-Id", workspace)
-        .header("originator", "AIDE monitor")
-        .header(
-            "User-Agent",
-            concat!("AIDE-monitor/", env!("CARGO_PKG_VERSION")),
-        )
+        .header("originator", CODEX_ORIGINATOR)
+        .header("User-Agent", CODEX_USER_AGENT)
         .header("Accept", "application/json"))
 }
 
@@ -438,6 +537,14 @@ mod tests {
             request.headers().get("ChatGPT-Account-Id").unwrap(),
             "synthetic-workspace"
         );
+        assert_eq!(
+            request.headers().get("originator").unwrap(),
+            CODEX_ORIGINATOR
+        );
+        assert_eq!(
+            request.headers().get("user-agent").unwrap(),
+            CODEX_USER_AGENT
+        );
         assert!(request.headers().get(AUTHORIZATION).unwrap().is_sensitive());
         assert!(request
             .headers()
@@ -681,5 +788,111 @@ mod tests {
             }
             task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn codex_local_fast_path_returns_without_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let path = dir.path().join("sessions/2026/12/04/rollout-fast.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                json!({
+                    "timestamp": (now - Duration::seconds(5)).to_rfc3339(),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "rate_limits": {
+                            "primary": {"used_percent": 30.0, "window_minutes": 300, "resets_at": (now + Duration::hours(2)).timestamp()},
+                            "secondary": {"used_percent": 10.0, "window_minutes": 10080, "resets_at": (now + Duration::days(4)).timestamp()}
+                        }
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        // Deliberately omit account_id so any network path would fail ACCOUNT_UNSUPPORTED.
+        let creds = Credentials {
+            account_email: None,
+            provider: "codex_usage".into(),
+            project_id: None,
+            gcp: false,
+            access_token: "synthetic".into(),
+            account_id: None,
+        };
+        let outcome = fetch_quota_with_options(
+            &client,
+            &creds,
+            "hud-local",
+            FetchOptions {
+                allow_antigravity_models_supplement: false,
+                codex_local_root: Some(dir.path()),
+                codex_source_id: Some("official-123"),
+                codex_local_max_age: Some(std::time::Duration::from_secs(300)),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.used_network);
+        assert_eq!(outcome.quota.windows[0].remaining_percent, Some(70.0));
+        assert_eq!(outcome.quota.windows[1].remaining_percent, Some(90.0));
+    }
+
+    #[tokio::test]
+    async fn antigravity_models_supplement_respects_toggle() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/models", server.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut request = vec![0_u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            let body = json!({
+                "models": {
+                    "gemini-3-flash": {
+                        "displayName": "Gemini 3 Flash",
+                        "quotaInfo": {"remainingFraction": 0.9, "resetTime": "2026-12-04T12:00:00Z"}
+                    }
+                }
+            })
+            .to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        });
+
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let mut quota = super::super::providers::parse(
+            &json!({"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-5h","remainingFraction":0.5}]}]}),
+            "antigravity",
+            "a",
+            Utc::now(),
+        )
+        .unwrap();
+        assert!(!has_gemini_5h(&quota));
+        let (attempted, found) = supplement_with_request(&mut quota, Ok(client.post(&endpoint))).await;
+        assert!(attempted);
+        assert!(found);
+        assert!(has_gemini_5h(&quota));
+        task.await.unwrap();
     }
 }

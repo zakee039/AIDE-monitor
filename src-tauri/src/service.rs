@@ -8,6 +8,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -15,6 +16,60 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
+
+#[derive(Clone, Copy)]
+struct GateTiming {
+    interval: Duration,
+    jitter_ms: u64,
+}
+
+#[derive(Clone)]
+struct GateTask {
+    job_id: String,
+    id: String,
+    source_id: String,
+    root: PathBuf,
+    generation: u64,
+    manual: bool,
+}
+
+#[cfg(test)]
+type TestFetcher = Arc<
+    dyn Fn(
+            &str,
+            &str,
+            &str,
+            bool,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<usage::FetchOutcome, ApiError>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+fn token_sha256(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+fn gate_jitter(max_ms: u64) -> Duration {
+    if max_ms == 0 {
+        return Duration::ZERO;
+    }
+    let bytes = *uuid::Uuid::new_v4().as_bytes();
+    let raw = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    Duration::from_millis(raw % (max_ms + 1))
+}
+
+fn periodic_jitter(interval_secs: u64) -> Duration {
+    let cap_ms = (interval_secs.saturating_mul(100)).min(30_000);
+    if cap_ms == 0 {
+        return Duration::from_secs(interval_secs);
+    }
+    let bytes = *uuid::Uuid::new_v4().as_bytes();
+    let raw = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let offset_ms = (raw % (2 * cap_ms + 1)) as i64 - cap_ms as i64;
+    let base_ms = interval_secs.saturating_mul(1000) as i64;
+    Duration::from_millis((base_ms + offset_ms).max(1000) as u64)
+}
 
 #[derive(Clone)]
 struct Entry {
@@ -44,13 +99,22 @@ struct Data {
     last_tick: Instant,
     next_source_scan: Instant,
     position_pending: Option<Instant>,
+    auth_paused: HashMap<String, Option<[u8; 32]>>,
+    auth_recheck_in_flight: HashSet<String>,
+    models_supplement_skip_until: HashMap<String, Instant>,
 }
 #[derive(Clone)]
 pub struct Service {
     data: Arc<Mutex<Data>>,
     app: Option<AppHandle>,
     client: reqwest::Client,
-    semaphore: Arc<tokio::sync::Semaphore>,
+    gates: Arc<Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<GateTask>>>>,
+    generation_notify: Arc<tokio::sync::Notify>,
+    gate_timing: Arc<Mutex<GateTiming>>,
+    #[cfg(test)]
+    test_gate_hold: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    test_fetcher: Arc<Mutex<Option<TestFetcher>>>,
     config_path: PathBuf,
     pub theme_dir: PathBuf,
     pub instance_id: String,
@@ -129,10 +193,22 @@ impl Service {
                 last_tick: Instant::now(),
                 next_source_scan: Instant::now(),
                 position_pending: None,
+                auth_paused: HashMap::new(),
+                auth_recheck_in_flight: HashSet::new(),
+                models_supplement_skip_until: HashMap::new(),
             })),
             app,
             client,
-            semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            gates: Arc::new(Mutex::new(HashMap::new())),
+            generation_notify: Arc::new(tokio::sync::Notify::new()),
+            gate_timing: Arc::new(Mutex::new(GateTiming {
+                interval: Duration::from_secs(10),
+                jitter_ms: 2000,
+            })),
+            #[cfg(test)]
+            test_gate_hold: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            test_fetcher: Arc::new(Mutex::new(None)),
             config_path,
             theme_dir: data_dir.join("themes"),
             instance_id: uuid::Uuid::new_v4().to_string(),
@@ -259,6 +335,10 @@ impl Service {
     fn save(&self, config: &Config) -> Result<(), ApiError> {
         config::atomic_json(&self.config_path, config)
     }
+    fn invalidate_locked(&self, d: &mut Data) {
+        Self::invalidate(d);
+        self.generation_notify.notify_waiters();
+    }
     fn invalidate(d: &mut Data) {
         d.generation += 1;
         d.handled_resets.clear();
@@ -346,7 +426,7 @@ impl Service {
             }
             Some(Err(error)) => {
                 d.next_source_scan = Instant::now() + Duration::from_secs(30);
-                Self::invalidate(&mut d);
+                self.invalidate_locked(&mut d);
                 d.source = SourceStatus {
                     state: if error.code == "SOURCE_UNSUPPORTED" {
                         "unsupported"
@@ -460,11 +540,14 @@ impl Service {
                     .map(|x| x.summary.id.clone())
                     .collect::<HashSet<_>>();
                 if old_ids != known {
-                    Self::invalidate(&mut d);
+                    self.invalidate_locked(&mut d);
                 }
                 d.config = config;
                 d.accounts = accounts;
                 d.quotas.retain(|id, _| known.contains(id));
+                d.auth_paused.retain(|id, _| known.contains(id));
+                d.models_supplement_skip_until
+                    .retain(|id, _| known.contains(id));
                 d.source = SourceStatus {
                     state: "ready".into(),
                     format: catalog.format,
@@ -531,8 +614,10 @@ impl Service {
             config.sources = sources;
             config.settings.settings_revision += 1;
             self.save(&config)?;
-            Self::invalidate(&mut d);
+            self.invalidate_locked(&mut d);
             d.config = config;
+            d.auth_paused.clear();
+            d.models_supplement_skip_until.clear();
         }
         self.event("settings.changed", None);
         self.rescan()
@@ -550,11 +635,13 @@ impl Service {
             config.selected_ids.clear();
             config.settings.settings_revision += 1;
             self.save(&config)?;
-            Self::invalidate(&mut d);
+            self.invalidate_locked(&mut d);
             d.config = config;
             d.accounts.clear();
             d.quotas.clear();
             d.cooldown.clear();
+            d.auth_paused.clear();
+            d.models_supplement_skip_until.clear();
         }
         self.event("settings.changed", None);
         self.rescan()
@@ -943,7 +1030,7 @@ impl Service {
         }
         config.settings.settings_revision += 1;
         self.save(&config)?;
-        Self::invalidate(&mut d);
+        self.invalidate_locked(&mut d);
         d.config = config;
         let selected = d.config.selected_ids.clone();
         let aliases = d.config.aliases.clone();
@@ -1150,7 +1237,23 @@ impl Service {
             .cloned()
             .ok_or_else(|| ApiError::new("NOT_FOUND", "刷新任务不存在或已过期"))
     }
+    #[cfg(test)]
+    fn set_gate_timing(&self, interval: Duration, jitter_ms: u64) {
+        *self.gate_timing.lock().expect("gate timing") = GateTiming {
+            interval,
+            jitter_ms,
+        };
+    }
+
     pub fn refresh(&self, request: RefreshRequest) -> Result<RefreshTicket, ApiError> {
+        self.refresh_internal(request, true)
+    }
+
+    fn refresh_internal(
+        &self,
+        request: RefreshRequest,
+        manual: bool,
+    ) -> Result<RefreshTicket, ApiError> {
         self.rescan()?;
         let now = Utc::now();
         let mut d = self.data.lock().expect("service state");
@@ -1179,27 +1282,27 @@ impl Service {
             .iter()
             .filter_map(|id| d.in_flight.get(id).cloned())
             .collect::<HashSet<_>>();
-        if !active.is_empty() {
-            if active.len() == 1 {
-                let job_id = active.iter().next().unwrap().clone();
-                if let Some(job) = d.jobs.get(&job_id) {
-                    let previous = job
-                        .items
-                        .iter()
-                        .map(|i| i.account_id.clone())
-                        .collect::<HashSet<_>>();
-                    if job.finished_at.is_none() && previous == set {
-                        return Ok(RefreshTicket {
-                            job_id,
-                            joined: true,
-                        });
-                    }
+        if active.len() == 1 {
+            let job_id = active.iter().next().unwrap().clone();
+            if let Some(job) = d.jobs.get(&job_id) {
+                let previous = job
+                    .items
+                    .iter()
+                    .map(|i| i.account_id.clone())
+                    .collect::<HashSet<_>>();
+                if job.finished_at.is_none() && previous == set {
+                    return Ok(RefreshTicket {
+                        job_id,
+                        joined: true,
+                    });
                 }
             }
-            return Err(ApiError::new(
-                "RATE_LIMITED",
-                "部分账号正在刷新，请稍后重试",
-            ));
+        }
+        if manual {
+            for id in &ids {
+                d.auth_paused.remove(id);
+                d.models_supplement_skip_until.remove(id);
+            }
         }
         d.jobs.retain(|_, job| {
             job.finished_at
@@ -1224,7 +1327,13 @@ impl Service {
         let mut eligible = vec![];
         let mut items = vec![];
         for id in &ids {
-            if let Some(retry) = d.cooldown.get(id).filter(|t| **t > now) {
+            if d.in_flight.contains_key(id) {
+                items.push(RefreshItem {
+                    account_id: id.clone(),
+                    state: "failed".into(),
+                    error: Some(ApiError::new("RATE_LIMITED", "部分账号正在刷新，请稍后重试")),
+                });
+            } else if let Some(retry) = d.cooldown.get(id).filter(|t| **t > now) {
                 let mut error = ApiError::new("RATE_LIMITED", "请等待刷新冷却结束");
                 error.retry_at = Some(retry.to_rfc3339());
                 items.push(RefreshItem {
@@ -1256,20 +1365,19 @@ impl Service {
                 d.accounts
                     .iter()
                     .find(|a| &a.summary.id == id)
-                    .map(|a| (id.clone(), a.source_id.clone(), a.root.clone()))
+                    .map(|a| {
+                        (
+                            id.clone(),
+                            a.source_id.clone(),
+                            a.root.clone(),
+                            a.summary.provider_id.clone(),
+                        )
+                    })
             })
             .collect::<Vec<_>>();
         for id in eligible {
             d.refresh_started.insert(id.clone(), Instant::now());
             d.in_flight.insert(id.clone(), job_id.clone());
-            d.cooldown
-                .insert(id.clone(), now + chrono::Duration::seconds(15));
-            let quota = d
-                .quotas
-                .entry(id.clone())
-                .or_insert_with(|| AccountQuota::empty(id));
-            quota.status = "refreshing".into();
-            quota.last_attempt_at = Some(now.to_rfc3339());
         }
         d.jobs.insert(
             job_id.clone(),
@@ -1284,20 +1392,93 @@ impl Service {
         drop(d);
         self.event("refresh.progress", Some(job_id.clone()));
         self.event("snapshot.changed", None);
-        for (id, source_id, root) in work {
-            let service = self.clone();
-            let job = job_id.clone();
-            tauri::async_runtime::spawn(async move {
-                service
-                    .run_account(job, id, source_id, root, generation)
-                    .await;
-            });
+        for (id, source_id, root, provider_id) in work {
+            self.enqueue_provider_task(
+                provider_id,
+                GateTask {
+                    job_id: job_id.clone(),
+                    id,
+                    source_id,
+                    root,
+                    generation,
+                    manual,
+                },
+            );
         }
         Ok(RefreshTicket {
             job_id,
             joined: false,
         })
     }
+
+    fn enqueue_provider_task(&self, provider_id: String, task: GateTask) {
+        let mut gates = self.gates.lock().expect("provider gates");
+        if let Some(tx) = gates.get(&provider_id) {
+            if tx.send(task.clone()).is_ok() {
+                return;
+            }
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = tx.send(task);
+        gates.insert(provider_id.clone(), tx);
+        let service = self.clone();
+        tauri::async_runtime::spawn(async move {
+            service.run_provider_worker(provider_id, rx).await;
+        });
+    }
+
+    async fn run_provider_worker(
+        &self,
+        _provider_id: String,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<GateTask>,
+    ) {
+        let mut next_earliest = Instant::now();
+        while let Some(task) = rx.recv().await {
+            loop {
+                let is_stale = {
+                    let d = self.data.lock().expect("service state");
+                    d.generation != task.generation
+                };
+                if is_stale {
+                    break;
+                }
+                let now_inst = Instant::now();
+                if now_inst >= next_earliest {
+                    break;
+                }
+                let sleep_dur = next_earliest - now_inst;
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                    _ = self.generation_notify.notified() => {}
+                }
+            }
+            #[cfg(test)]
+            {
+                let is_stale = {
+                    let d = self.data.lock().expect("service state");
+                    d.generation != task.generation
+                };
+                if !is_stale {
+                    let _hold = self.test_gate_hold.lock().await;
+                }
+            }
+            let started_at = Instant::now();
+            if let Some((used_network, retry_delay)) = self.run_account_task(task).await {
+                if used_network {
+                    let finished_at = Instant::now();
+                    let timing = *self.gate_timing.lock().expect("gate timing");
+                    let mut next =
+                        (started_at + timing.interval + gate_jitter(timing.jitter_ms))
+                            .max(finished_at);
+                    if let Some(delay) = retry_delay {
+                        next = next.max(finished_at + delay.min(Duration::from_secs(120)));
+                    }
+                    next_earliest = next;
+                }
+            }
+        }
+    }
+
     fn account_client(&self, id: &str) -> Result<reqwest::Client, ApiError> {
         let settings = self.settings();
         let Some(proxy_id) = settings.account_proxies.get(id) else {
@@ -1311,6 +1492,7 @@ impl Service {
         crate::network::proxy_client(&proxy.address)
     }
 
+    #[cfg(test)]
     async fn run_account(
         &self,
         job_id: String,
@@ -1319,104 +1501,175 @@ impl Service {
         root: PathBuf,
         generation: u64,
     ) {
-        let permit = tokio::time::timeout(
-            Duration::from_secs(60),
-            self.semaphore.clone().acquire_owned(),
-        )
-        .await;
-        let result = match permit {
-            Ok(Ok(_permit)) => {
+        let _ = self
+            .run_account_task(GateTask {
+                job_id,
+                id,
+                source_id,
+                root,
+                generation,
+                manual: true,
+            })
+            .await;
+    }
+
+    async fn run_account_task(&self, task: GateTask) -> Option<(bool, Option<Duration>)> {
+        let GateTask {
+            job_id,
+            id,
+            source_id,
+            root,
+            generation,
+            manual,
+        } = task;
+        let (account_interval, allow_models) = {
+            let mut d = self.data.lock().expect("service state");
+            if d.generation != generation {
+                if d.in_flight.get(&id) == Some(&job_id) {
+                    d.in_flight.remove(&id);
+                }
+                return None;
+            }
+            if let Some(job) = d.jobs.get_mut(&job_id) {
+                if let Some(item) = job.items.iter_mut().find(|i| i.account_id == id) {
+                    item.state = "running".into();
+                }
+            }
+            let quota = d
+                .quotas
+                .entry(id.clone())
+                .or_insert_with(|| AccountQuota::empty(&id));
+            quota.status = "refreshing".into();
+            quota.last_attempt_at = Some(Utc::now().to_rfc3339());
+            let interval = d
+                .config
+                .settings
+                .account_interval(&id)
+                .unwrap_or(d.config.settings.refresh_interval_seconds);
+            let allow_models = d
+                .models_supplement_skip_until
+                .get(&id)
+                .is_none_or(|until| Instant::now() >= *until);
+            (interval, allow_models)
+        };
+        self.event("refresh.progress", Some(job_id.clone()));
+        self.event("snapshot.changed", None);
+
+        let mut token_hash: Option<[u8; 32]> = None;
+        let used_network: bool;
+        let root_copy = root.clone();
+        let source_copy = source_id.clone();
+        let result = match tokio::task::spawn_blocking(move || {
+            cockpit::read_credentials(&root_copy, &source_copy)
+        })
+        .await
+        {
+            Ok(Ok(credentials)) => {
+                token_hash = Some(token_sha256(&credentials.access_token));
                 {
                     let mut d = self.data.lock().expect("service state");
                     if d.generation != generation {
                         if d.in_flight.get(&id) == Some(&job_id) {
                             d.in_flight.remove(&id);
                         }
-                        return;
-                    }
-                    if let Some(job) = d.jobs.get_mut(&job_id) {
-                        if let Some(item) = job.items.iter_mut().find(|i| i.account_id == id) {
-                            item.state = "running".into()
-                        }
+                        return None;
                     }
                 }
-                let root_copy = root.clone();
-                let source_copy = source_id.clone();
-                match tokio::task::spawn_blocking(move || {
-                    cockpit::read_credentials(&root_copy, &source_copy)
-                })
-                .await
+                let client = self.account_client(&id);
+                let codex_local_max_age = if !manual && credentials.provider == "codex_usage" {
+                    Some(Duration::from_secs(account_interval.min(300)))
+                } else {
+                    None
+                };
+                let first_result = self
+                    .execute_fetch(
+                        &client,
+                        &credentials,
+                        &id,
+                        usage::FetchOptions {
+                            allow_antigravity_models_supplement: allow_models,
+                            codex_local_root: Some(root.as_path()),
+                            codex_source_id: Some(source_id.as_str()),
+                            codex_local_max_age,
+                        },
+                        manual,
+                    )
+                    .await;
+                if first_result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| e.code == "AUTH_EXPIRED")
                 {
-                    Ok(Ok(credentials)) => {
-                        {
-                            let mut d = self.data.lock().expect("service state");
-                            if d.generation != generation {
-                                if d.in_flight.get(&id) == Some(&job_id) {
-                                    d.in_flight.remove(&id);
-                                }
-                                return;
+                    let root_copy = root.clone();
+                    let source_copy = source_id.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        cockpit::read_credentials(&root_copy, &source_copy)
+                    })
+                    .await
+                    {
+                        Ok(Ok(new)) if new.access_token != credentials.access_token => {
+                            token_hash = Some(token_sha256(&new.access_token));
+                            let valid = {
+                                let d = self.data.lock().expect("service state");
+                                d.generation == generation
+                            };
+                            if valid {
+                                self.execute_fetch(
+                                    &client,
+                                    &new,
+                                    &id,
+                                    usage::FetchOptions {
+                                        allow_antigravity_models_supplement: allow_models,
+                                        codex_local_root: Some(root.as_path()),
+                                        codex_source_id: Some(source_id.as_str()),
+                                        codex_local_max_age,
+                                    },
+                                    manual,
+                                )
+                                .await
+                            } else {
+                                first_result
                             }
                         }
-                        let client = self.account_client(&id);
-                        let result = match &client {
-                            Ok(client) => usage::fetch_quota(client, &credentials, &id).await,
-                            Err(error) => Err(error.clone()),
-                        };
-                        if result
-                            .as_ref()
-                            .err()
-                            .is_some_and(|e| e.code == "AUTH_EXPIRED")
-                        {
-                            let root_copy = root.clone();
-                            let source_copy = source_id.clone();
-                            match tokio::task::spawn_blocking(move || {
-                                cockpit::read_credentials(&root_copy, &source_copy)
-                            })
-                            .await
-                            {
-                                Ok(Ok(new)) if new.access_token != credentials.access_token => {
-                                    let valid = {
-                                        let d = self.data.lock().expect("service state");
-                                        d.generation == generation
-                                    };
-                                    if valid {
-                                        usage::fetch_quota(
-                                            client.as_ref().expect("successful initial client"),
-                                            &new,
-                                            &id,
-                                        )
-                                        .await
-                                    } else {
-                                        result
-                                    }
-                                }
-                                _ => result,
-                            }
-                        } else {
-                            result
-                        }
+                        _ => first_result,
                     }
-                    Ok(Err(error)) => Err(error),
-                    Err(_) => Err(ApiError::new("IO_ERROR", "读取账号时发生错误")),
+                } else {
+                    first_result
                 }
             }
-            _ => Err(ApiError::new("TIMEOUT", "账号刷新排队超时，请稍后重试")),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(ApiError::new("IO_ERROR", "读取账号时发生错误")),
         };
+
         let now = Utc::now();
         let mut d = self.data.lock().expect("service state");
         if d.generation != generation || d.in_flight.get(&id) != Some(&job_id) {
             if d.in_flight.get(&id) == Some(&job_id) {
                 d.in_flight.remove(&id);
             }
-            return;
+            return None;
         }
         d.in_flight.remove(&id);
         let succeeded = result.is_ok();
         let error = result.as_ref().err().cloned();
+        let mut retry_delay: Option<Duration> = None;
         let mut pools_changed = false;
         let mut settings_changed = false;
         match result {
-            Ok(mut quota) => {
+            Ok(outcome) => {
+                used_network = outcome.used_network;
+                let mut quota = outcome.quota;
+                d.auth_paused.remove(&id);
+                if quota
+                    .windows
+                    .iter()
+                    .any(|w| w.id == "gemini-5h" && w.remaining_percent.is_some())
+                {
+                    d.models_supplement_skip_until.remove(&id);
+                } else if outcome.models_supplement_attempted && !outcome.models_supplement_found {
+                    d.models_supplement_skip_until
+                        .insert(id.clone(), Instant::now() + Duration::from_secs(6 * 3600));
+                }
                 let interval = d
                     .config
                     .settings
@@ -1430,6 +1683,8 @@ impl Service {
                 if let Some(previous) = d.quotas.get(&id) {
                     crate::quota_history::retain_missing(&mut quota, previous);
                 }
+                d.cooldown
+                    .insert(id.clone(), now + chrono::Duration::seconds(15));
                 update_reset_backoff(&mut d, &id, &quota, now);
                 d.samples.insert(id.clone(), Instant::now());
                 d.clock_pending.remove(&id);
@@ -1439,6 +1694,19 @@ impl Service {
                 }
             }
             Err(error) => {
+                used_network =
+                    token_hash.is_some() && !matches!(error.code.as_str(), "ACCOUNT_UNSUPPORTED");
+                if error.code == "RATE_LIMITED" {
+                    retry_delay = error
+                        .retry_at
+                        .as_ref()
+                        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                        .and_then(|t| t.with_timezone(&Utc).signed_duration_since(now).to_std().ok())
+                        .or(Some(Duration::from_secs(60)));
+                }
+                if matches!(error.code.as_str(), "AUTH_EXPIRED" | "UPSTREAM_FORBIDDEN") {
+                    d.auth_paused.insert(id.clone(), token_hash);
+                }
                 for (key, learner) in d.config.ratio_learning.iter_mut() {
                     if crate::quota_pools::source_id(key) == id {
                         learner.observe(&AccountQuota::empty(key));
@@ -1522,6 +1790,29 @@ impl Service {
             },
             Some(job_id),
         );
+        Some((used_network, retry_delay))
+    }
+
+    async fn execute_fetch(
+        &self,
+        client: &Result<reqwest::Client, ApiError>,
+        credentials: &crate::adapters::cockpit::Credentials,
+        id: &str,
+        options: usage::FetchOptions<'_>,
+        manual: bool,
+    ) -> Result<usage::FetchOutcome, ApiError> {
+        #[cfg(test)]
+        {
+            let hook = self.test_fetcher.lock().unwrap().clone();
+            if let Some(f) = hook {
+                return f(id, &credentials.provider, &credentials.access_token, manual).await;
+            }
+        }
+        let _ = manual;
+        match client {
+            Ok(client) => usage::fetch_quota_with_options(client, credentials, id, options).await,
+            Err(error) => Err(error.clone()),
+        }
     }
     pub fn tick(&self) {
         let now = Utc::now();
@@ -1544,7 +1835,7 @@ impl Service {
         let elapsed = d.last_tick.elapsed().as_secs_f64();
         let wall = (now - d.last_wall).num_milliseconds() as f64 / 1000.0;
         if (wall - elapsed).abs() > 5.0 {
-            Self::invalidate(&mut d);
+            self.invalidate_locked(&mut d);
             d.clock_pending = d.config.selected_ids.iter().cloned().collect();
             changed = true;
         }
@@ -1587,7 +1878,7 @@ impl Service {
             }
         }
         if d.config.settings.auto_refresh && Instant::now() >= d.next_auto {
-            d.next_auto = Instant::now() + Duration::from_secs(interval);
+            d.next_auto = Instant::now() + periodic_jitter(interval);
             due = d
                 .config
                 .selected_ids
@@ -1630,6 +1921,28 @@ impl Service {
                 && d.cooldown.get(id).is_none_or(|t| *t <= now)
                 && d.config.selected_ids.contains(id)
         });
+        let mut normal_due = Vec::new();
+        let mut paused_recheck = Vec::new();
+        for id in due {
+            if let Some(paused_hash) = d.auth_paused.get(&id).copied() {
+                if !d.auth_recheck_in_flight.contains(&id) {
+                    if let Some(entry) = d.accounts.iter().find(|a| a.summary.id == id) {
+                        paused_recheck.push((
+                            id.clone(),
+                            paused_hash,
+                            entry.source_id.clone(),
+                            entry.root.clone(),
+                        ));
+                    }
+                }
+            } else {
+                normal_due.push(id);
+            }
+        }
+        for (id, _, _, _) in &paused_recheck {
+            d.refresh_started.insert(id.clone(), Instant::now());
+            d.auth_recheck_in_flight.insert(id.clone());
+        }
         let save_position = d
             .position_pending
             .is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
@@ -1643,9 +1956,47 @@ impl Service {
         if changed {
             self.event("snapshot.changed", None)
         }
-        if !due.is_empty() {
-            let _ = self.refresh(RefreshRequest {
-                account_ids: Some(due),
+        if !normal_due.is_empty() {
+            let _ = self.refresh_internal(
+                RefreshRequest {
+                    account_ids: Some(normal_due),
+                },
+                false,
+            );
+        }
+        for (id, paused_hash, source_id, root) in paused_recheck {
+            let service = self.clone();
+            tauri::async_runtime::spawn(async move {
+                let new_hash = tokio::task::spawn_blocking(move || {
+                    cockpit::read_credentials(&root, &source_id)
+                        .ok()
+                        .map(|creds| token_sha256(&creds.access_token))
+                })
+                .await
+                .ok()
+                .flatten();
+                let should_resume = {
+                    let mut d = service.data.lock().expect("service state");
+                    d.auth_recheck_in_flight.remove(&id);
+                    if let Some(hash) = new_hash {
+                        if Some(hash) != paused_hash && d.auth_paused.contains_key(&id) {
+                            d.auth_paused.remove(&id);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if should_resume {
+                    let _ = service.refresh_internal(
+                        RefreshRequest {
+                            account_ids: Some(vec![id]),
+                        },
+                        false,
+                    );
+                }
             });
         }
     }
@@ -1657,14 +2008,20 @@ impl Service {
                 d.config
                     .selected_ids
                     .iter()
-                    .filter(|id| d.config.settings.account_interval(id).is_some())
+                    .filter(|id| {
+                        d.config.settings.account_interval(id).is_some()
+                            && !d.auth_paused.contains_key(*id)
+                    })
                     .cloned()
                     .collect::<Vec<_>>()
             };
             if !ids.is_empty() {
-                let _ = service.refresh(RefreshRequest {
-                    account_ids: Some(ids),
-                });
+                let _ = service.refresh_internal(
+                    RefreshRequest {
+                        account_ids: Some(ids),
+                    },
+                    false,
+                );
             }
             let mut timer = tokio::time::interval(Duration::from_secs(1));
             loop {
@@ -2281,12 +2638,7 @@ mod tests {
     async fn reset_due_during_cooldown_is_retried_when_cooldown_ends() {
         let (_dir, service, id) = synthetic_service();
         // Keep spawned refresh tasks queued throughout the assertions; no I/O can start.
-        let permits = service
-            .semaphore
-            .clone()
-            .acquire_many_owned(2)
-            .await
-            .unwrap();
+        let permits = service.test_gate_hold.lock().await;
         {
             let mut d = service.data.lock().unwrap();
             d.config.settings.auto_refresh = true;
@@ -2322,12 +2674,7 @@ mod tests {
     async fn disabled_auto_refresh_does_not_query_after_resets_or_clock_changes() {
         let (_dir, service, id) = synthetic_service();
         // An accidental request remains observable as a queued job and cannot perform I/O.
-        let permits = service
-            .semaphore
-            .clone()
-            .acquire_many_owned(2)
-            .await
-            .unwrap();
+        let permits = service.test_gate_hold.lock().await;
         {
             let mut d = service.data.lock().unwrap();
             let mut quota = synthetic_quota(&id, true);
@@ -2464,12 +2811,7 @@ mod tests {
     #[tokio::test]
     async fn account_override_enables_global_off_and_respects_own_interval() {
         let (_dir, service, id) = synthetic_service();
-        let permits = service
-            .semaphore
-            .clone()
-            .acquire_many_owned(2)
-            .await
-            .unwrap();
+        let permits = service.test_gate_hold.lock().await;
         {
             let mut d = service.data.lock().unwrap();
             d.config.settings.account_refresh.insert(id.clone(), 3600);
@@ -2496,12 +2838,7 @@ mod tests {
     #[tokio::test]
     async fn account_off_blocks_periodic_reset_and_clock_refresh_but_not_manual() {
         let (_dir, service, id) = synthetic_service();
-        let permits = service
-            .semaphore
-            .clone()
-            .acquire_many_owned(2)
-            .await
-            .unwrap();
+        let permits = service.test_gate_hold.lock().await;
         {
             let mut d = service.data.lock().unwrap();
             d.config.settings.auto_refresh = true;
@@ -2665,5 +3002,461 @@ mod tests {
         let inherited = service.update_settings(serde_json::from_value(serde_json::json!({"expectedRevision":saved.settings_revision,"accountRefresh":{}})).unwrap()).unwrap();
         assert_eq!(inherited.account_interval(&id), None);
         assert!(service.update_settings(serde_json::from_value(serde_json::json!({"expectedRevision":inherited.settings_revision,"accountRefresh":{id:42}})).unwrap()).is_err());
+    }
+
+    fn multi_provider_service() -> (tempfile::TempDir, Service, String, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(source.join("codex_accounts")).unwrap();
+        std::fs::create_dir(source.join("claude_accounts")).unwrap();
+        std::fs::write(
+            source.join("codex_accounts.json"),
+            json!({
+                "version":"1.0",
+                "accounts":[
+                    {"id":"codex-1","email":"c1@example.test"},
+                    {"id":"codex-2","email":"c2@example.test"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for cid in ["codex-1", "codex-2"] {
+            std::fs::write(
+                source.join(format!("codex_accounts/{cid}.json")),
+                json!({
+                    "id":cid, "auth_mode":"oauth", "account_id":"ws",
+                    "tokens":{"access_token":format!("tok-{cid}")}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            source.join("claude_accounts.json"),
+            json!({"accounts":[{"id":"claude-1","email":"cl1@example.test"}]}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            source.join("claude_accounts/claude-1.json"),
+            json!({
+                "id":"claude-1",
+                "claude_credentials_raw":{"claudeAiOauth":{"accessToken":"tok-claude-1"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let service = Service::new(dir.path().join("hud"), None).unwrap();
+        service.choose_source(source).unwrap();
+        let all = service.accounts(true);
+        let a1 = all
+            .iter()
+            .find(|a| a.display_name == "c1")
+            .unwrap()
+            .id
+            .clone();
+        let a2 = all
+            .iter()
+            .find(|a| a.display_name == "c2")
+            .unwrap()
+            .id
+            .clone();
+        let b1 = all
+            .iter()
+            .find(|a| a.display_name == "cl1")
+            .unwrap()
+            .id
+            .clone();
+        service
+            .select_accounts(AccountSelectionPatch {
+                account_pools: None,
+                pool_aliases: None,
+                expected_revision: service.settings().settings_revision,
+                account_ids: vec![a1.clone(), a2.clone(), b1.clone()],
+                aliases: None,
+            })
+            .unwrap();
+        service.data.lock().unwrap().config.settings.auto_refresh = false;
+        (dir, service, a1, a2, b1)
+    }
+
+    async fn wait_job_done(service: &Service, job_id: &str) {
+        for _ in 0..200 {
+            if service.job(job_id).unwrap().finished_at.is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("job {job_id} did not finish in time");
+    }
+
+    #[tokio::test]
+    async fn gatekeeper_runs_providers_concurrently_and_paces_same_provider_fifo() {
+        let (_dir, service, a1, a2, b1) = multi_provider_service();
+        service.set_gate_timing(Duration::from_millis(160), 0);
+
+        let log = Arc::new(Mutex::new(Vec::<(String, Instant, Instant)>::new()));
+        let active_codex = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_codex = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let log_c = log.clone();
+        let active_c = active_codex.clone();
+        let max_c = max_codex.clone();
+        let a1_c = a1.clone();
+        let b1_c = b1.clone();
+        *service.test_fetcher.lock().unwrap() = Some(Arc::new(move |id, provider, _tok, _manual| {
+            let id = id.to_owned();
+            let provider = provider.to_owned();
+            let log = log_c.clone();
+            let active_c = active_c.clone();
+            let max_c = max_c.clone();
+            let a1_c = a1_c.clone();
+            let b1_c = b1_c.clone();
+            Box::pin(async move {
+                let start = Instant::now();
+                if provider == "codex_usage" {
+                    let cur = active_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    max_c.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                }
+                if id == a1_c || id == b1_c {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if provider == "codex_usage" {
+                    active_c.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let end = Instant::now();
+                log.lock().unwrap().push((id.clone(), start, end));
+                Ok(usage::FetchOutcome {
+                    quota: synthetic_quota(&id, false),
+                    used_network: true,
+                    models_supplement_attempted: false,
+                    models_supplement_found: false,
+                })
+            })
+        }));
+
+        let ticket = service
+            .refresh(RefreshRequest {
+                account_ids: Some(vec![a1.clone(), a2.clone(), b1.clone()]),
+            })
+            .unwrap();
+        wait_job_done(&service, &ticket.job_id).await;
+
+        assert_eq!(max_codex.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let entries = log.lock().unwrap();
+        let pos_a1 = entries.iter().position(|e| e.0 == a1).unwrap();
+        let pos_a2 = entries.iter().position(|e| e.0 == a2).unwrap();
+        let pos_b1 = entries.iter().position(|e| e.0 == b1).unwrap();
+        assert!(pos_a1 < pos_a2, "same provider must execute FIFO");
+        // a1 and b1 must overlap in time (different provider pools run concurrently)
+        let (_, a1_start, a1_end) = entries[pos_a1];
+        let (_, b1_start, b1_end) = entries[pos_b1];
+        let (_, a2_start, _) = entries[pos_a2];
+        assert!(a1_start < b1_end && b1_start < a1_end);
+        // a2 must start at least gate_timing.interval (160ms) after a1 started
+        assert!(a2_start.duration_since(a1_start) >= Duration::from_millis(145));
+    }
+
+    #[tokio::test]
+    async fn refresh_started_anchors_at_t0_while_cooldown_starts_at_completion() {
+        let (_dir, service, a1, a2, _) = multi_provider_service();
+        service.set_gate_timing(Duration::from_millis(150), 0);
+
+        *service.test_fetcher.lock().unwrap() = Some(Arc::new(move |id, _p, _tok, _m| {
+            let id = id.to_owned();
+            Box::pin(async move {
+                Ok(usage::FetchOutcome {
+                    quota: synthetic_quota(&id, false),
+                    used_network: true,
+                    models_supplement_attempted: false,
+                    models_supplement_found: false,
+                })
+            })
+        }));
+
+        let t0 = Instant::now();
+        let ticket = service
+            .refresh(RefreshRequest {
+                account_ids: Some(vec![a1.clone(), a2.clone()]),
+            })
+            .unwrap();
+        // refresh_started is recorded at t0 for all enqueued accounts, and cooldown is NOT set while queued.
+        {
+            let d = service.data.lock().unwrap();
+            assert!(d.refresh_started.contains_key(&a1));
+            assert!(d.refresh_started.contains_key(&a2));
+            assert!(!d.cooldown.contains_key(&a1));
+            assert!(!d.cooldown.contains_key(&a2));
+        }
+        wait_job_done(&service, &ticket.job_id).await;
+        let done = Instant::now();
+        let d = service.data.lock().unwrap();
+        assert!(d.refresh_started[&a2].duration_since(t0) < Duration::from_millis(80));
+        // Cooldown for a2 was set at completion (~t0 + 150ms), so its expiry is ~15s after completion.
+        let cd_a2 = d.cooldown[&a2];
+        let remaining = cd_a2.signed_duration_since(Utc::now()).num_seconds();
+        assert!(remaining >= 13 && done.duration_since(t0) >= Duration::from_millis(135));
+    }
+
+    #[tokio::test]
+    async fn partial_in_flight_overlap_enqueues_idle_accounts() {
+        let (_dir, service, a1, a2, b1) = multi_provider_service();
+        service.set_gate_timing(Duration::from_millis(10), 0);
+
+        let started_a1 = Arc::new(tokio::sync::Notify::new());
+        let release_a1 = Arc::new(tokio::sync::Notify::new());
+        let started_c = started_a1.clone();
+        let release_c = release_a1.clone();
+        let a1_c = a1.clone();
+        *service.test_fetcher.lock().unwrap() = Some(Arc::new(move |id, _p, _tok, _m| {
+            let id = id.to_owned();
+            let started_c = started_c.clone();
+            let release_c = release_c.clone();
+            let a1_c = a1_c.clone();
+            Box::pin(async move {
+                if id == a1_c {
+                    started_c.notify_one();
+                    release_c.notified().await;
+                }
+                Ok(usage::FetchOutcome {
+                    quota: synthetic_quota(&id, false),
+                    used_network: false,
+                    models_supplement_attempted: false,
+                    models_supplement_found: false,
+                })
+            })
+        }));
+
+        let t1 = service
+            .refresh(RefreshRequest {
+                account_ids: Some(vec![a1.clone()]),
+            })
+            .unwrap();
+        started_a1.notified().await;
+
+        let t2 = service
+            .refresh(RefreshRequest {
+                account_ids: Some(vec![a1.clone(), a2.clone(), b1.clone()]),
+            })
+            .unwrap();
+        assert!(!t2.joined);
+        assert_ne!(t1.job_id, t2.job_id);
+        let j2 = service.job(&t2.job_id).unwrap();
+        assert_eq!(j2.items.iter().find(|i| i.account_id == a1).unwrap().state, "failed");
+
+        // b1 (independent provider pool) completes even while a1 blocks the codex_usage pool.
+        for _ in 0..100 {
+            if service
+                .job(&t2.job_id)
+                .unwrap()
+                .items
+                .iter()
+                .find(|i| i.account_id == b1)
+                .unwrap()
+                .state
+                == "succeeded"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            service
+                .job(&t2.job_id)
+                .unwrap()
+                .items
+                .iter()
+                .find(|i| i.account_id == b1)
+                .unwrap()
+                .state,
+            "succeeded"
+        );
+
+        // Once a1 is released, a2 proceeds in the codex_usage pool and finishes t2.
+        release_a1.notify_one();
+        wait_job_done(&service, &t1.job_id).await;
+        wait_job_done(&service, &t2.job_id).await;
+        assert_eq!(
+            service
+                .job(&t2.job_id)
+                .unwrap()
+                .items
+                .iter()
+                .find(|i| i.account_id == a2)
+                .unwrap()
+                .state,
+            "succeeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_circuit_breaker_pauses_auto_refresh_and_recovers_on_token_change() {
+        let (dir, service, id) = synthetic_service();
+        service.set_gate_timing(Duration::from_millis(10), 0);
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        *service.test_fetcher.lock().unwrap() = Some(Arc::new(move |id, _p, tok, _m| {
+            let id = id.to_owned();
+            let tok = tok.to_owned();
+            let calls_c = calls_c.clone();
+            Box::pin(async move {
+                calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if tok == "synthetic-test-token" {
+                    Err(ApiError::new("UPSTREAM_FORBIDDEN", "403 forbidden"))
+                } else {
+                    Ok(usage::FetchOutcome {
+                        quota: synthetic_quota(&id, false),
+                        used_network: false,
+                        models_supplement_attempted: false,
+                        models_supplement_found: false,
+                    })
+                }
+            })
+        }));
+
+        let t1 = service
+            .refresh(RefreshRequest {
+                account_ids: Some(vec![id.clone()]),
+            })
+            .unwrap();
+        wait_job_done(&service, &t1.job_id).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(service.data.lock().unwrap().auth_paused.contains_key(&id));
+
+        // Automatic tick with unchanged token must NOT invoke network fetcher.
+        {
+            let mut d = service.data.lock().unwrap();
+            d.config.settings.auto_refresh = true;
+            d.cooldown.remove(&id);
+            d.next_auto = Instant::now() - Duration::from_secs(1);
+        }
+        service.tick();
+        for _ in 0..40 {
+            if !service
+                .data
+                .lock()
+                .unwrap()
+                .auth_recheck_in_flight
+                .contains(&id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(service.data.lock().unwrap().auth_paused.contains_key(&id));
+
+        // Update local token on disk; next periodic tick auto-recovers and queries once.
+        std::fs::write(
+            dir.path().join("source/codex_accounts/synthetic-source-id.json"),
+            json!({
+                "id":"synthetic-source-id", "auth_mode":"oauth", "account_id":"synthetic-workspace",
+                "tokens":{"access_token":"fresh-new-token"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        {
+            let mut d = service.data.lock().unwrap();
+            d.cooldown.remove(&id);
+            d.next_auto = Instant::now() - Duration::from_secs(1);
+        }
+        service.tick();
+        for _ in 0..100 {
+            if calls.load(std::sync::atomic::Ordering::SeqCst) >= 2
+                && !service.data.lock().unwrap().in_flight.contains_key(&id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(!service.data.lock().unwrap().auth_paused.contains_key(&id));
+        assert_eq!(service.snapshot().quotas[0].status, "ok");
+
+        // Trigger 401/403 again and verify manual refresh clears pause and runs immediately.
+        std::fs::write(
+            dir.path().join("source/codex_accounts/synthetic-source-id.json"),
+            json!({
+                "id":"synthetic-source-id", "auth_mode":"oauth", "account_id":"synthetic-workspace",
+                "tokens":{"access_token":"synthetic-test-token"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        {
+            let mut d = service.data.lock().unwrap();
+            d.cooldown.remove(&id);
+        }
+        let t2 = service
+            .refresh(RefreshRequest {
+                account_ids: Some(vec![id.clone()]),
+            })
+            .unwrap();
+        wait_job_done(&service, &t2.job_id).await;
+        assert!(service.data.lock().unwrap().auth_paused.contains_key(&id));
+        {
+            let mut d = service.data.lock().unwrap();
+            d.cooldown.remove(&id);
+        }
+        let t3 = service
+            .refresh(RefreshRequest {
+                account_ids: Some(vec![id.clone()]),
+            })
+            .unwrap();
+        wait_job_done(&service, &t3.job_id).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn generation_invalidation_wakes_sleeping_worker_immediately() {
+        let (_dir, service, a1, a2, _) = multi_provider_service();
+        // Very long pacing interval so a2 would sleep 60s unless woken by generation invalidation.
+        service.set_gate_timing(Duration::from_secs(60), 0);
+
+        *service.test_fetcher.lock().unwrap() = Some(Arc::new(move |id, _p, _tok, _m| {
+            let id = id.to_owned();
+            Box::pin(async move {
+                Ok(usage::FetchOutcome {
+                    quota: synthetic_quota(&id, false),
+                    used_network: true,
+                    models_supplement_attempted: false,
+                    models_supplement_found: false,
+                })
+            })
+        }));
+
+        let ticket = service
+            .refresh(RefreshRequest {
+                account_ids: Some(vec![a1.clone(), a2.clone()]),
+            })
+            .unwrap();
+        for _ in 0..100 {
+            if !service.data.lock().unwrap().in_flight.contains_key(&a1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(service.data.lock().unwrap().in_flight.contains_key(&a2));
+
+        let start = Instant::now();
+        {
+            let mut d = service.data.lock().unwrap();
+            service.invalidate_locked(&mut d);
+        }
+        for _ in 0..100 {
+            if !service.data.lock().unwrap().in_flight.contains_key(&a2) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!service.data.lock().unwrap().in_flight.contains_key(&a2));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(service.job(&ticket.job_id).unwrap().state, "cancelled");
     }
 }

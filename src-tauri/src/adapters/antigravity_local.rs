@@ -5,15 +5,68 @@ use serde_json::Value;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug)]
-struct CachedProbe {
-    pid: u32,
-    ports: Vec<u16>,
-    token: String,
-    cached_at: Instant,
+const READY_PROBE_TTL: Duration = Duration::from_secs(300);
+const UNAVAILABLE_PROBE_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProbeEntry {
+    Ready {
+        pid: u32,
+        ports: Vec<u16>,
+        token: String,
+        cached_at: Instant,
+    },
+    Unavailable {
+        pid: u32,
+        cached_at: Instant,
+    },
 }
 
-static PROBE_CACHE: Mutex<Option<CachedProbe>> = Mutex::new(None);
+#[derive(Debug, PartialEq, Eq)]
+enum CacheLookup {
+    HitReady(Vec<u16>, String),
+    HitUnavailable,
+    Miss,
+}
+
+fn lookup_probe_cache(
+    entry: Option<&ProbeEntry>,
+    now: Instant,
+    is_alive: impl Fn(u32) -> bool,
+    current_pid: impl FnOnce() -> Option<u32>,
+) -> CacheLookup {
+    match entry {
+        Some(ProbeEntry::Ready {
+            pid,
+            ports,
+            token,
+            cached_at,
+        }) if now.saturating_duration_since(*cached_at) < READY_PROBE_TTL && is_alive(*pid) => {
+            CacheLookup::HitReady(ports.clone(), token.clone())
+        }
+        Some(ProbeEntry::Unavailable { pid, cached_at })
+            if now.saturating_duration_since(*cached_at) < UNAVAILABLE_PROBE_TTL
+                && is_alive(*pid)
+                && current_pid() == Some(*pid) =>
+        {
+            CacheLookup::HitUnavailable
+        }
+        _ => CacheLookup::Miss,
+    }
+}
+
+fn next_probe_entry_on_failure(pid: u32, saw_mismatch: bool, now: Instant) -> Option<ProbeEntry> {
+    if saw_mismatch {
+        None
+    } else {
+        Some(ProbeEntry::Unavailable {
+            pid,
+            cached_at: now,
+        })
+    }
+}
+
+static PROBE_CACHE: Mutex<Option<ProbeEntry>> = Mutex::new(None);
 
 #[cfg(windows)]
 pub async fn fetch_quota(
@@ -22,7 +75,7 @@ pub async fn fetch_quota(
     identity_client: &reqwest::Client,
 ) -> Result<AccountQuota, ApiError> {
     let expected_email = credentials.account_email.as_deref().unwrap_or("");
-    let (ports, token) = probe_ports_and_token()
+    let (pid, ports, token) = probe_ports_and_token()
         .ok_or_else(|| ApiError::new("NOT_RUNNING", "本地 Language Server 未运行"))?;
 
     let client = reqwest::Client::builder()
@@ -35,10 +88,12 @@ pub async fn fetch_quota(
     // Only resolve a stale/alias email after a live server reports a different identity.
     // Keep the result within this fetch: never reuse it across credentials or login switches.
     let mut canonical_email = None;
+    let mut saw_mismatch = false;
     for port in ports {
         match fetch_verified(&client, port, &token, expected_email, hud_account_id).await {
             Ok(quota) => return Ok(quota),
             Err(error) if error.code == "LOCAL_ACCOUNT_MISMATCH" => {
+                saw_mismatch = true;
                 let resolved = match &canonical_email {
                     Some(result) => result,
                     None => canonical_email.insert(
@@ -59,9 +114,12 @@ pub async fn fetch_quota(
         }
     }
 
-    // If probing with cached info failed, invalidate the cache so next attempt rediscovers.
+    // Cache non-mismatch failures as unavailable for 10 minutes while the PID stays alive so
+    // v2.34+ servers that block local RPC or hide CSRF tokens do not repeatedly probe memory.
     if let Ok(mut guard) = PROBE_CACHE.lock() {
-        *guard = None;
+        if let Some(entry) = next_probe_entry_on_failure(pid, saw_mismatch, Instant::now()) {
+            *guard = Some(entry);
+        }
     }
 
     Err(ApiError::new(
@@ -208,28 +266,41 @@ async fn fetch_verified(
 }
 
 #[cfg(windows)]
-fn probe_ports_and_token() -> Option<(Vec<u16>, String)> {
-    // 1. Check in-memory cache first (valid for 5 minutes as long as process PID is alive)
+fn probe_ports_and_token() -> Option<(u32, Vec<u16>, String)> {
+    let now = Instant::now();
+    // 1. Check in-memory cache first (ready for 5m, unavailable negative cache for 10m).
     if let Ok(guard) = PROBE_CACHE.lock() {
-        if let Some(cached) = &*guard {
-            if cached.cached_at.elapsed() < Duration::from_secs(300) {
-                if is_process_alive(cached.pid) {
-                    return Some((cached.ports.clone(), cached.token.clone()));
+        match lookup_probe_cache(guard.as_ref(), now, is_process_alive, find_language_server_pid) {
+            CacheLookup::HitReady(ports, token) => {
+                if let Some(ProbeEntry::Ready { pid, .. }) = guard.as_ref() {
+                    return Some((*pid, ports, token));
                 }
             }
+            CacheLookup::HitUnavailable => return None,
+            CacheLookup::Miss => {}
         }
     }
 
     // 2. Discover pid and token via fast, zero-subprocesses Win32 APIs (< 2ms)
     let pid = find_language_server_pid()?;
-    let token = read_csrf_token(pid)?;
-    let ports = get_listening_ports(pid);
-    if ports.is_empty() || token.is_empty() {
+    let token = read_csrf_token(pid).filter(|t| !t.is_empty());
+    let ports = if token.is_some() {
+        get_listening_ports(pid)
+    } else {
+        Vec::new()
+    };
+    let Some(token) = token.filter(|_| !ports.is_empty()) else {
+        if let Ok(mut guard) = PROBE_CACHE.lock() {
+            *guard = Some(ProbeEntry::Unavailable {
+                pid,
+                cached_at: Instant::now(),
+            });
+        }
         return None;
-    }
+    };
 
     if let Ok(mut guard) = PROBE_CACHE.lock() {
-        *guard = Some(CachedProbe {
+        *guard = Some(ProbeEntry::Ready {
             pid,
             ports: ports.clone(),
             token: token.clone(),
@@ -237,7 +308,7 @@ fn probe_ports_and_token() -> Option<(Vec<u16>, String)> {
         });
     }
 
-    Some((ports, token))
+    Some((pid, ports, token))
 }
 
 #[cfg(windows)]
@@ -633,5 +704,41 @@ mod tests {
             }
             task.await.unwrap();
         }
+    }
+
+    #[test]
+    fn negative_probe_cache_respects_ttl_pid_and_account_mismatch() {
+        let now = Instant::now();
+        let unavail = ProbeEntry::Unavailable {
+            pid: 42,
+            cached_at: now,
+        };
+        assert_eq!(
+            lookup_probe_cache(Some(&unavail), now + Duration::from_secs(599), |p| p == 42, || Some(42)),
+            CacheLookup::HitUnavailable
+        );
+        // Expired after 10 minutes -> miss
+        assert_eq!(
+            lookup_probe_cache(Some(&unavail), now + Duration::from_secs(600), |p| p == 42, || Some(42)),
+            CacheLookup::Miss
+        );
+        // Process exited or PID changed -> miss
+        assert_eq!(
+            lookup_probe_cache(Some(&unavail), now + Duration::from_secs(10), |_| false, || Some(42)),
+            CacheLookup::Miss
+        );
+        assert_eq!(
+            lookup_probe_cache(Some(&unavail), now + Duration::from_secs(10), |_| true, || Some(99)),
+            CacheLookup::Miss
+        );
+        // Non-mismatch failure records Unavailable; mismatch does not
+        assert_eq!(
+            next_probe_entry_on_failure(42, false, now),
+            Some(ProbeEntry::Unavailable {
+                pid: 42,
+                cached_at: now
+            })
+        );
+        assert_eq!(next_probe_entry_on_failure(42, true, now), None);
     }
 }
